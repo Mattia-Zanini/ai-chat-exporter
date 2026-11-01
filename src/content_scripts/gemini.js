@@ -27,11 +27,10 @@
     },
     
     TIMING: {
-      SCROLL_DELAY: 2000,
-      POPUP_DURATION: 900,
+      SCROLL_DELAY: 800,
       NOTIFICATION_CLEANUP_DELAY: 1000,
       MAX_SCROLL_ATTEMPTS: 60,
-      MAX_STABLE_SCROLLS: 4
+      MAX_STABLE_SCROLLS: 2
     },
     
     STYLES: {
@@ -49,7 +48,7 @@
     MATH_INLINE_SELECTOR: '.math-inline[data-math]',
     
     DEFAULT_FILENAME: 'gemini_chat_export',
-    MARKDOWN_HEADER: '# Gemini Chat Export',
+    MARKDOWN_HEADER: 'Gemini Chat Export',
     EXPORT_TIMESTAMP_FORMAT: 'Exported on:'
   };
 
@@ -69,24 +68,7 @@
     }
   }
 
-  class StringUtils {
-    static sanitizeFilename(text) {
-      return text
-        .replace(/[\\/:*?"<>|.]/g, '')
-        .replace(/\s+/g, '_')
-        .replace(/^_+|_+$/g, '');
-    }
-
-    static removeCitations(text) {
-      return text
-        .replace(/\[cite_start\]/g, '')
-        .replace(/\[cite:[\d,\s]+\]/g, '')
-        // Note: Numerical markers like +1 are now handled via DOM pruning in extractModelResponse
-        // to avoid any conflict with mathematical expressions like "x + 2"
-        .replace(/\n{3,}/g, '\n\n')
-        .trim();
-    }
-  }
+  // StringUtils and sanitizeCustomFilename live in src/lib/text.js (shared, testable).
 
   class DOMUtils {
     static sleep(ms) {
@@ -115,7 +97,6 @@
       });
       popup.textContent = message;
       document.body.appendChild(popup);
-      setTimeout(() => popup.remove(), CONFIG.TIMING.POPUP_DURATION);
       return popup;
     }
   }
@@ -127,13 +108,13 @@
   class FilenameService {
     static getConversationTitle() {
       const titleCard = document.querySelector(CONFIG.SELECTORS.CONVERSATION_TITLE);
-      return titleCard ? titleCard.textContent.trim() : '';
+      return cleanGeminiTitle(titleCard?.textContent || document.title);
     }
 
     static generate(customFilename, conversationTitle) {
       // Priority: custom > conversation title > page title > timestamp
       if (customFilename && customFilename.trim()) {
-        const base = this._sanitizeCustomFilename(customFilename);
+        const base = sanitizeCustomFilename(customFilename);
         return base || `${CONFIG.DEFAULT_FILENAME}_${DateUtils.getDateString()}`;
       }
 
@@ -143,20 +124,8 @@
         if (safeTitle) return `${safeTitle}_${DateUtils.getDateString()}`;
       }
 
-      // Fallback to page title
-      const pageTitle = document.querySelector('title')?.textContent.trim();
-      if (pageTitle) {
-        const safeTitle = StringUtils.sanitizeFilename(pageTitle);
-        if (safeTitle) return `${safeTitle}_${DateUtils.getDateString()}`;
-      }
-
       // Final fallback
       return `${CONFIG.DEFAULT_FILENAME}_${DateUtils.getDateString()}`;
-    }
-
-    static _sanitizeCustomFilename(filename) {
-      let base = filename.trim().replace(/\.[^/.]+$/, '');
-      return base.replace(/[^a-zA-Z0-9_\-]/g, '_');
     }
   }
 
@@ -171,26 +140,32 @@
         throw new Error('Could not find chat history container. Are you on a Gemini chat page?');
       }
 
+      // Nothing to load when the history already fits on screen.
+      if (scrollContainer.scrollHeight <= scrollContainer.clientHeight) return;
+
       let stableScrolls = 0;
       let scrollAttempts = 0;
-      let lastScrollTop = null;
+      let lastHeight = scrollContainer.scrollHeight;
+      let lastTurnCount = document.querySelectorAll(CONFIG.SELECTORS.CONVERSATION_TURN).length;
 
-      while (stableScrolls < CONFIG.TIMING.MAX_STABLE_SCROLLS && 
+      // Lazy-loaded history grows scrollHeight (and the turn count). Two
+      // unchanged probes in a row mean the load has finished.
+      while (stableScrolls < CONFIG.TIMING.MAX_STABLE_SCROLLS &&
              scrollAttempts < CONFIG.TIMING.MAX_SCROLL_ATTEMPTS) {
-        const currentTurnCount = document.querySelectorAll(CONFIG.SELECTORS.CONVERSATION_TURN).length;
         scrollContainer.scrollTop = 0;
         await DOMUtils.sleep(CONFIG.TIMING.SCROLL_DELAY);
-        
-        const scrollTop = scrollContainer.scrollTop;
-        const newTurnCount = document.querySelectorAll(CONFIG.SELECTORS.CONVERSATION_TURN).length;
-        
-        if (newTurnCount === currentTurnCount && (lastScrollTop === scrollTop || scrollTop === 0)) {
+
+        const height = scrollContainer.scrollHeight;
+        const turnCount = document.querySelectorAll(CONFIG.SELECTORS.CONVERSATION_TURN).length;
+
+        if (height === lastHeight && turnCount === lastTurnCount) {
           stableScrolls++;
         } else {
           stableScrolls = 0;
         }
-        
-        lastScrollTop = scrollTop;
+
+        lastHeight = height;
+        lastTurnCount = turnCount;
         scrollAttempts++;
       }
     }
@@ -231,11 +206,13 @@
     }
 
     _createTurndownService() {
-      if (typeof window.TurndownService !== 'function') {
-        return null;
+      // Firefox content scripts expose shared script globals on the sandbox, not on `window`.
+      const TurndownCtor = typeof TurndownService !== 'undefined' ? TurndownService : window.TurndownService;
+      if (typeof TurndownCtor !== 'function') {
+        throw new Error('Turndown library not loaded; check that src/lib/turndown.js is in the manifest.');
       }
 
-      const service = new window.TurndownService({
+      const service = new TurndownCtor({
         codeBlockStyle: 'fenced',
         emDelimiter: '*',
         strongDelimiter: '**',
@@ -339,137 +316,11 @@
       const chips = clone.querySelectorAll(CONFIG.SELECTORS.SOURCE_CHIP + ', source-inline-chip');
       chips.forEach(chip => chip.remove());
 
-      let result = '';
-      if (this.turndownService) {
-        // Pass the cleaned DOM clone to Turndown
-        result = this.turndownService.turndown(clone);
-      } else {
-        result = FallbackConverter.convertToMarkdown(clone);
-      }
+      // Pass the cleaned DOM clone to Turndown
+      const result = this.turndownService.turndown(clone);
       
       // Remove other known citation patterns (backward compatibility)
       return StringUtils.removeCitations(result);
-    }
-  }
-
-  // ============================================================================
-  // FALLBACK CONVERTER (when Turndown unavailable)
-  // ============================================================================
-  
-  class FallbackConverter {
-    static convertToMarkdown(container) {
-      return Array.from(container.childNodes).map(node => this._blockText(node)).join('');
-    }
-
-    static _inlineText(node) {
-      if (!node) return '';
-      if (node.nodeType === Node.TEXT_NODE) return node.textContent || '';
-
-      if (node.nodeType !== Node.ELEMENT_NODE) return '';
-
-      const el = node;
-      if (el.matches?.(CONFIG.MATH_INLINE_SELECTOR)) {
-        const latex = el.getAttribute('data-math') || '';
-        return `$${latex}$`;
-      }
-      
-      // Skip citation elements to prevent "noisy" exports
-      if (el.nodeName === 'SOURCE-INLINE-CHIP' || el.matches?.(CONFIG.SELECTORS.SOURCE_CHIP)) {
-        return '';
-      }
-
-      const tag = el.tagName.toLowerCase();
-      if (tag === 'br') return '\n';
-      if (tag === 'b' || tag === 'strong') {
-        return `**${Array.from(el.childNodes).map(n => this._inlineText(n)).join('')}**`;
-      }
-      if (tag === 'i' || tag === 'em') {
-        return `*${Array.from(el.childNodes).map(n => this._inlineText(n)).join('')}*`;
-      }
-      if (tag === 'code') {
-        return `\`${el.textContent || ''}\``;
-      }
-
-      return Array.from(el.childNodes).map(n => this._inlineText(n)).join('');
-    }
-
-    static _blockText(el) {
-      if (!el) return '';
-
-      if (el.nodeType === Node.TEXT_NODE) {
-        return (el.textContent || '').trim();
-      }
-
-      if (el.nodeType !== Node.ELEMENT_NODE) return '';
-
-      // Skip citation elements to ensure mathematical expressions like "1 + 2" are not affected
-      // Added nodeName check for robust tag matching
-      if (el.nodeName === 'SOURCE-INLINE-CHIP' || el.matches?.(CONFIG.SELECTORS.SOURCE_CHIP)) {
-        return '';
-      }
-
-      const tag = el.tagName.toLowerCase();
-
-      if (el.matches?.(CONFIG.MATH_BLOCK_SELECTOR)) {
-        const latex = el.getAttribute('data-math') || '';
-        return `$$${latex}$$\n\n`;
-      }
-
-      const handlers = {
-        h1: () => `# ${this._inlineText(el)}\n\n`,
-        h2: () => `## ${this._inlineText(el)}\n\n`,
-        h3: () => `### ${this._inlineText(el)}\n\n`,
-        h4: () => `#### ${this._inlineText(el)}\n\n`,
-        h5: () => `##### ${this._inlineText(el)}\n\n`,
-        h6: () => `###### ${this._inlineText(el)}\n\n`,
-        p: () => `${this._inlineText(el)}\n\n`,
-        hr: () => `---\n\n`,
-        blockquote: () => this._convertBlockquote(el),
-        pre: () => `\`\`\`\n${el.textContent || ''}\n\`\`\`\n\n`,
-        ul: () => this._convertList(el, false),
-        ol: () => this._convertList(el, true),
-        table: () => this._convertTable(el)
-      };
-
-      if (handlers[tag]) {
-        return handlers[tag]();
-      }
-
-      // Default: process child nodes
-      return Array.from(el.childNodes).map(n => this._blockText(n)).join('');
-    }
-
-    static _convertBlockquote(el) {
-      const lines = Array.from(el.childNodes).map(n => this._blockText(n)).join('').trim().split('\n');
-      return lines.map(line => line ? `> ${line}` : '>').join('\n') + '\n\n';
-    }
-
-    static _convertList(el, isOrdered) {
-      const items = Array.from(el.querySelectorAll(':scope > li'));
-      const converted = items.map((li, i) => {
-        const marker = isOrdered ? `${i + 1}.` : '-';
-        return `${marker} ${this._inlineText(li).trim()}`;
-      }).join('\n');
-      return `${converted}\n\n`;
-    }
-
-    static _convertTable(el) {
-      const rows = Array.from(el.querySelectorAll('tr'));
-      if (!rows.length) return '';
-      
-      const getCells = row => Array.from(row.querySelectorAll('th,td'))
-        .map(cell => this._inlineText(cell).replace(/\n/g, ' ').trim());
-      
-      const header = getCells(rows[0]);
-      const separator = header.map(() => '---');
-      const body = rows.slice(1).map(getCells);
-      
-      const lines = [
-        `| ${header.join(' | ')} |`,
-        `| ${separator.join(' | ')} |`,
-        ...body.map(r => `| ${r.join(' | ')} |`)
-      ];
-      return `${lines.join('\n')}\n\n`;
     }
   }
 
@@ -529,8 +380,7 @@
   // SELECTION MANAGER
   // ============================================================================
   class SelectionManager {
-    constructor(checkboxManager) {
-      this.checkboxManager = checkboxManager;
+    constructor() {
       this.lastSelection = 'all';
     }
 
@@ -672,143 +522,13 @@
     }
   }
 
-  function tableToMarkdown(table, service) {
-    const rows = Array.from(table.querySelectorAll('tr'));
-    if (!rows.length) return '';
-
-    const toCells = row => Array.from(row.querySelectorAll('th,td'))
-      .map(cell => service.turndown(cell.innerHTML).replace(/\n+/g, ' ').trim());
-
-    const header = toCells(rows[0]);
-    const separator = header.map(() => '---');
-    const body = rows.slice(1).map(toCells);
-
-    const lines = [
-      `| ${header.join(' | ')} |`,
-      `| ${separator.join(' | ')} |`,
-      ...body.map(r => `| ${r.join(' | ')} |`)
-    ];
-
-    return `${lines.join('\n')}\n\n`;
-  }
-
-  function inlineText(node) {
-    if (!node) return '';
-    if (node.nodeType === Node.TEXT_NODE) return node.textContent || '';
-
-    if (node.nodeType !== Node.ELEMENT_NODE) return '';
-
-    const el = node;
-    if (el.matches(CONFIG.MATH_INLINE_SELECTOR)) {
-      const latex = el.getAttribute('data-math') || '';
-      return `$${latex}$`;
-    }
-
-    // Skip citation elements to ensure mathematical expressions like "1 + 2" are not affected
-    if (el.nodeName === 'SOURCE-INLINE-CHIP' || el.matches(CONFIG.SELECTORS.SOURCE_CHIP)) {
-      return '';
-    }
-
-    const tag = el.tagName.toLowerCase();
-    if (tag === 'br') return '\n';
-    if (tag === 'b' || tag === 'strong') {
-      return `**${Array.from(el.childNodes).map(inlineText).join('')}**`;
-    }
-    if (tag === 'i' || tag === 'em') {
-      return `*${Array.from(el.childNodes).map(inlineText).join('')}*`;
-    }
-    if (tag === 'code') {
-      return `\`${el.textContent || ''}\``;
-    }
-
-    return Array.from(el.childNodes).map(inlineText).join('');
-  }
-
-  function blockText(el) {
-    if (!el) return '';
-
-    if (el.nodeType === Node.TEXT_NODE) {
-      return (el.textContent || '').trim();
-    }
-
-    if (el.nodeType !== Node.ELEMENT_NODE) return '';
-
-    // Skip citation elements to ensure mathematical expressions like "1 + 2" are not affected
-    if (el.nodeName === 'SOURCE-INLINE-CHIP' || el.matches(CONFIG.SELECTORS.SOURCE_CHIP)) {
-      return '';
-    }
-
-    const tag = el.tagName.toLowerCase();
-
-    if (el.matches(CONFIG.MATH_BLOCK_SELECTOR)) {
-      const latex = el.getAttribute('data-math') || '';
-      return `$$${latex}$$\n\n`;
-    }
-
-    switch (tag) {
-      case 'h1': return `# ${inlineText(el)}\n\n`;
-      case 'h2': return `## ${inlineText(el)}\n\n`;
-      case 'h3': return `### ${inlineText(el)}\n\n`;
-      case 'h4': return `#### ${inlineText(el)}\n\n`;
-      case 'h5': return `##### ${inlineText(el)}\n\n`;
-      case 'h6': return `###### ${inlineText(el)}\n\n`;
-      case 'p': return `${inlineText(el)}\n\n`;
-      case 'hr': return `---\n\n`;
-      case 'blockquote': {
-        const lines = Array.from(el.childNodes).map(blockText).join('').trim().split('\n');
-        return lines.map(line => line ? `> ${line}` : '>').join('\n') + '\n\n';
-      }
-      case 'pre': {
-        const code = el.textContent || '';
-        return `\
-\
-\
-${code}\n\
-\
-\n`;
-      }
-      case 'ul': {
-        const items = Array.from(el.querySelectorAll(':scope > li'))
-          .map(li => `- ${inlineText(li).trim()}`)
-          .join('\n');
-        return `${items}\n\n`;
-      }
-      case 'ol': {
-        const items = Array.from(el.querySelectorAll(':scope > li'))
-          .map((li, i) => `${i + 1}. ${inlineText(li).trim()}`)
-          .join('\n');
-        return `${items}\n\n`;
-      }
-      case 'table': {
-        const rows = Array.from(el.querySelectorAll('tr'));
-        if (!rows.length) return '';
-        const cells = row => Array.from(row.querySelectorAll('th,td'))
-          .map(cell => inlineText(cell).replace(/\n/g, ' ').trim());
-        const header = cells(rows[0]);
-        const sep = header.map(() => '---');
-        const body = rows.slice(1).map(r => cells(r));
-        const lines = [
-          `| ${header.join(' | ')} |`,
-          `| ${sep.join(' | ')} |`,
-          ...body.map(r => `| ${r.join(' | ')} |`)
-        ];
-        return `${lines.join('\n')}\n\n`;
-      }
-      case 'div':
-      case 'section':
-      case 'article':
-      default: {
-        return Array.from(el.childNodes).map(blockText).join('');
-      }
-    }
-  }
-
   // ============================================================================
   // EXPORT SERVICE
   // ============================================================================
   class ExportService {
-    constructor(checkboxManager) {
+    constructor(checkboxManager, selectionManager) {
       this.checkboxManager = checkboxManager;
+      this.selectionManager = selectionManager;
       this.markdownConverter = new MarkdownConverter();
     }
 
@@ -820,73 +540,83 @@ ${code}\n\
 
     async buildMarkdown(turns, conversationTitle) {
       let markdown = this._buildMarkdownHeader(conversationTitle);
+      const progress = DOMUtils.createNotification('Preparing export...');
 
-      for (let i = 0; i < turns.length; i++) {
-        const turn = turns[i];
-        DOMUtils.createNotification(`Processing message ${i + 1} of ${turns.length}...`);
+      try {
+        for (let i = 0; i < turns.length; i++) {
+          const turn = turns[i];
+          progress.textContent = `Processing message ${i + 1} of ${turns.length}...`;
 
-        // User message
-        const userQueryElem = turn.querySelector(CONFIG.SELECTORS.USER_QUERY);
-        if (userQueryElem) {
-          const cb = userQueryElem.querySelector(`.${CONFIG.CHECKBOX_CLASS}`);
-          if (cb?.checked) {
-            const userQuery = this.markdownConverter.extractUserQuery(userQueryElem);
-            if (userQuery) {
-              markdown += `## 👤 You\n\n${userQuery}\n\n`;
+          // User message
+          const userQueryElem = turn.querySelector(CONFIG.SELECTORS.USER_QUERY);
+          if (userQueryElem) {
+            const cb = userQueryElem.querySelector(`.${CONFIG.CHECKBOX_CLASS}`);
+            if (cb?.checked) {
+              const userQuery = this.markdownConverter.extractUserQuery(userQueryElem);
+              if (userQuery) {
+                markdown += `## 👤 You\n\n${userQuery}\n\n`;
+              }
             }
           }
-        }
 
-        // Model response (DOM-based extraction)
-        const modelRespElem = turn.querySelector(CONFIG.SELECTORS.MODEL_RESPONSE);
-        if (modelRespElem) {
-          const cb = modelRespElem.querySelector(`.${CONFIG.CHECKBOX_CLASS}`);
-          if (cb?.checked) {
-            const modelResponse = this.markdownConverter.extractModelResponse(modelRespElem);
-            if (modelResponse) {
-              markdown += `## 🤖 Gemini\n\n${modelResponse}\n\n`;
-            } else {
-              markdown += `## 🤖 Gemini\n\n[Note: Could not extract model response from message ${i + 1}.]\n\n`;
+          // Model response (DOM-based extraction)
+          const modelRespElem = turn.querySelector(CONFIG.SELECTORS.MODEL_RESPONSE);
+          if (modelRespElem) {
+            const cb = modelRespElem.querySelector(`.${CONFIG.CHECKBOX_CLASS}`);
+            if (cb?.checked) {
+              const modelResponse = this.markdownConverter.extractModelResponse(modelRespElem);
+              if (modelResponse) {
+                markdown += `## 🤖 Gemini\n\n${modelResponse}\n\n`;
+              } else {
+                markdown += `## 🤖 Gemini\n\n[Note: Could not extract model response from message ${i + 1}.]\n\n`;
+              }
             }
           }
-        }
 
-        markdown += '---\n\n';
+          markdown += '---\n\n';
+        }
+      } finally {
+        progress.remove();
       }
 
       return markdown;
     }
 
     async execute(exportMode, customFilename) {
-      try {
-        // Load all messages
-        await ScrollService.loadAllMessages();
+      // Load all messages
+      await ScrollService.loadAllMessages();
 
-        // Get all turns and inject checkboxes
-        const turns = Array.from(document.querySelectorAll(CONFIG.SELECTORS.CONVERSATION_TURN));
-        this.checkboxManager.injectCheckboxes();
+      // Get all turns and inject checkboxes
+      const turns = Array.from(document.querySelectorAll(CONFIG.SELECTORS.CONVERSATION_TURN));
+      this.checkboxManager.injectCheckboxes();
 
-        // Check if any messages selected
-        if (!this.checkboxManager.hasAnyChecked()) {
-          alert('Please select at least one message to export using the checkboxes or the dropdown.');
-          return;
-        }
+      // Apply the preset to messages loaded during this export too
+      this.selectionManager.reapplyIfNeeded();
 
-        // Get title and build markdown
-        const conversationTitle = FilenameService.getConversationTitle();
-        const markdown = await this.buildMarkdown(turns, conversationTitle);
+      if (!this.checkboxManager.hasAnyChecked()) {
+        throw new Error('Please select at least one message to export using the checkboxes or the dropdown.');
+      }
 
-        // Export based on mode
-        if (exportMode === 'clipboard') {
-          await FileExportService.exportToClipboard(markdown);
-        } else {
-          const filename = FilenameService.generate(customFilename, conversationTitle);
-          FileExportService.downloadMarkdown(markdown, filename);
-        }
+      // Get title and build markdown
+      const conversationTitle = FilenameService.getConversationTitle();
+      let markdown = await this.buildMarkdown(turns, conversationTitle);
 
-      } catch (error) {
-        console.error('Export error:', error);
-        alert(`Export failed: ${error.message}`);
+      // Gemini dropped the LaTeX attribute: warn instead of shipping garbage silently
+      const missingMath = turns.some(turn => {
+        const model = turn.querySelector(CONFIG.SELECTORS.MODEL_RESPONSE);
+        const checked = model?.querySelector(`.${CONFIG.CHECKBOX_CLASS}`)?.checked;
+        return checked && !!model.querySelector('.math-block:not([data-math])');
+      });
+      if (missingMath) {
+        markdown = '> ⚠️ Some formulas may be incomplete: Gemini changed its page format.\n\n' + markdown;
+      }
+
+      // Export based on mode
+      if (exportMode === 'clipboard') {
+        await FileExportService.exportToClipboard(markdown);
+      } else {
+        const filename = FilenameService.generate(customFilename, conversationTitle);
+        FileExportService.downloadMarkdown(markdown, filename);
       }
     }
   }
@@ -897,8 +627,8 @@ ${code}\n\
   class ExportController {
     constructor() {
       this.checkboxManager = new CheckboxManager();
-      this.selectionManager = new SelectionManager(this.checkboxManager);
-      this.exportService = new ExportService(this.checkboxManager);
+      this.selectionManager = new SelectionManager();
+      this.exportService = new ExportService(this.checkboxManager, this.selectionManager);
       this.button = null;
       this.dropdown = null;
     }
@@ -957,8 +687,10 @@ ${code}\n\
       document.addEventListener('mousedown', (e) => {
         if (this.dropdown.style.display !== 'none' && 
             !this.dropdown.contains(e.target) && 
-            e.target !== this.button) {
+            e.target !== this.button &&
+            !e.target?.classList?.contains(CONFIG.CHECKBOX_CLASS)) {
           this.dropdown.style.display = 'none';
+          this.checkboxManager.removeAll();
         }
       });
     }
@@ -1000,6 +732,7 @@ ${code}\n\
 
       } catch (error) {
         console.error('Export error:', error);
+        alert(`Export failed: ${error.message}`);
       } finally {
         this.button.disabled = false;
         this.button.textContent = 'Export Chat';
@@ -1020,9 +753,6 @@ ${code}\n\
       };
 
       updateVisibility();
-
-      const observer = new MutationObserver(updateVisibility);
-      observer.observe(document.body, { childList: true, subtree: true });
 
       if (chrome?.storage?.onChanged) {
         chrome.storage.onChanged.addListener((changes, area) => {
