@@ -19,7 +19,9 @@
       CHAT_CONTAINER: '[data-test-id="chat-history-container"]',
       CONVERSATION_TURN: 'div.conversation-container',
       USER_QUERY: 'user-query',
-      USER_QUERY_TEXT: '.query-text .query-text-line',
+      // All the block types Gemini uses inside .query-text. Lists and code
+      // are separate blocks, not .query-text-line elements.
+      USER_QUERY_BLOCKS: ':scope > .query-text-line, :scope > ol > li, :scope > ul > li, :scope > pre, :scope > blockquote',
       MODEL_RESPONSE: 'model-response',
       MODEL_RESPONSE_CONTENT: 'message-content .markdown',
       CONVERSATION_TITLE: '[data-test-id="conversation-title"]',
@@ -289,16 +291,26 @@
 
     extractUserQuery(userQueryElement) {
       if (!userQueryElement) return '';
-      
-      const queryLines = userQueryElement.querySelectorAll(CONFIG.SELECTORS.USER_QUERY_TEXT);
-      if (queryLines.length === 0) {
-        const queryText = userQueryElement.querySelector('.query-text, .user-query-container');
-        return queryText ? queryText.textContent.trim() : '';
-      }
-      
-      return Array.from(queryLines)
-        .map(line => line.textContent.trim())
-        .filter(text => text.length > 0)
+
+      const queryText = userQueryElement.querySelector('.query-text');
+      if (!queryText) return '';
+
+      const blocks = queryText.querySelectorAll(CONFIG.SELECTORS.USER_QUERY_BLOCKS);
+      if (!blocks.length) return queryText.textContent.trim();
+
+      return Array.from(blocks)
+        .map(block => {
+          const text = block.textContent.trim();
+          if (!text) return '';
+          if (block.matches('li')) {
+            const list = block.parentElement;
+            return list.tagName === 'OL'
+              ? `${Array.from(list.children).indexOf(block) + 1}. ${text}`
+              : `- ${text}`;
+          }
+          return text;
+        })
+        .filter(Boolean)
         .join('\n');
     }
 
